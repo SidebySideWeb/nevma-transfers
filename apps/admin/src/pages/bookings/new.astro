@@ -568,6 +568,39 @@ const pageData = {
     </aside>
   </form>
 
+  <dialog class="dialog" id="nb-tight" aria-labelledby="nb-tight-h">
+    <div class="dialog-head">
+      <p class="eyebrow">Schedule</p>
+      <h2 id="nb-tight-h">Tight schedule</h2>
+    </div>
+    <div class="dialog-body">
+      <p id="nb-tight-text">
+        This time sits inside the usual buffer or travel padding for another job on this vehicle. You can
+        proceed without that padding, or change the pick-up time.
+      </p>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn btn-quiet" type="button" id="nb-tight-change">Change time</button>
+      <button class="btn" type="button" id="nb-tight-go">Proceed anyway</button>
+    </div>
+  </dialog>
+
+  <dialog class="dialog" id="nb-time-conflict" aria-labelledby="nb-time-conflict-h">
+    <div class="dialog-head">
+      <p class="eyebrow">Schedule</p>
+      <h2 id="nb-time-conflict-h">Time conflict</h2>
+    </div>
+    <div class="dialog-body">
+      <p id="nb-time-conflict-text">
+        This vehicle is already assigned to another booking at that time.
+      </p>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn btn-quiet" type="button" id="nb-time-conflict-cancel">Cancel</button>
+      <button class="btn" type="button" id="nb-time-conflict-go">Proceed anyway</button>
+    </div>
+  </dialog>
+
   <script type="application/json" id="nb-data" set:html={JSON.stringify(pageData)} />
 
   <script>

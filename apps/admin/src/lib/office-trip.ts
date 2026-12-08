@@ -181,12 +181,30 @@ export async function classAvailabilityForTrip(
   };
 }
 
-export type VehicleOffer = { id: string; label: string; free: boolean };
+/** Hard trip window vs soft buffer padding (office confirm-before-proceed). */
+export type VehicleConflict = 'none' | 'buffer' | 'busy';
+
+export type VehicleOffer = {
+  id: string;
+  label: string;
+  /** Selectable unless conflict === 'busy'. */
+  free: boolean;
+  conflict: VehicleConflict;
+};
+
+export function classifyVehicleConflict(
+  coreOverlaps: boolean,
+  bufferOverlaps: boolean,
+): VehicleConflict {
+  if (coreOverlaps) return 'busy';
+  if (bufferOverlaps) return 'buffer';
+  return 'none';
+}
 
 /**
- * Active vehicles of a class, flagged free or busy for the trip window.
- * ponytail: reads the class's bookings and blocks and compares in code; fine for a small fleet,
- * move to an RPC if the fleet or booking volume grows.
+ * Active vehicles of a class for the trip window.
+ * `busy` = core trip overlap (or a blocked slot); `buffer` = only class buffer / padding clash.
+ * ponytail: reads bookings and blocks in code; fine for a small fleet.
  */
 export async function freeVehiclesForClass(
   supabase: Db,
@@ -205,7 +223,8 @@ export async function freeVehiclesForClass(
     .eq('active', true)
     .maybeSingle();
   if (!cls) throw new TripError('Unknown vehicle class');
-  const range = tripRange(pickup, input.durationMinutes, cls.buffer_minutes);
+  const coreRange = tripRange(pickup, input.durationMinutes, 0);
+  const bufferRange = tripRange(pickup, input.durationMinutes, cls.buffer_minutes);
   const { data: vehicles } = await supabase
     .from('vehicles')
     .select('id, label')
@@ -215,21 +234,38 @@ export async function freeVehiclesForClass(
   const ids = (vehicles ?? []).map((v) => v.id);
   if (!ids.length) return [];
 
-  const [bookings, blocks] = await Promise.all([
+  // Load candidates by buffer overlap, then classify hard vs soft using each booking's real trip.
+  const [{ data: overlapRows }, { data: blocks }] = await Promise.all([
     supabase
       .from('bookings')
-      .select('vehicle_id, status, hold_expires_at')
+      .select('vehicle_id, status, hold_expires_at, pickup_at, duration_minutes')
       .in('vehicle_id', ids)
       .in('status', ['pending', 'confirmed', 'assigned'])
-      .filter('blocked_range', 'ov', range),
-    supabase.from('blocked_slots').select('vehicle_id').in('vehicle_id', ids).filter('range', 'ov', range),
+      .filter('blocked_range', 'ov', bufferRange),
+    supabase
+      .from('blocked_slots')
+      .select('vehicle_id')
+      .in('vehicle_id', ids)
+      .filter('range', 'ov', coreRange),
   ]);
   const now = Date.now();
-  const busy = new Set<string>();
-  for (const b of bookings.data ?? []) {
-    const live = b.status !== 'pending' || (b.hold_expires_at && new Date(b.hold_expires_at).getTime() > now);
-    if (live && b.vehicle_id) busy.add(b.vehicle_id);
+  const coreBusy = new Set<string>();
+  const bufferBusy = new Set<string>();
+  const coreStart = pickup.getTime();
+  const coreEnd = coreStart + input.durationMinutes * 60_000;
+  for (const b of overlapRows ?? []) {
+    const live =
+      b.status !== 'pending' || (b.hold_expires_at && new Date(b.hold_expires_at).getTime() > now);
+    if (!live || !b.vehicle_id) continue;
+    bufferBusy.add(b.vehicle_id);
+    const theirStart = new Date(b.pickup_at).getTime();
+    const theirEnd = theirStart + Number(b.duration_minutes) * 60_000;
+    if (coreStart < theirEnd && theirStart < coreEnd) coreBusy.add(b.vehicle_id);
   }
-  for (const s of blocks.data ?? []) busy.add(s.vehicle_id);
-  return (vehicles ?? []).map((v) => ({ id: v.id, label: v.label, free: !busy.has(v.id) }));
+  for (const s of blocks ?? []) coreBusy.add(s.vehicle_id);
+
+  return (vehicles ?? []).map((v) => {
+    const conflict = classifyVehicleConflict(coreBusy.has(v.id), bufferBusy.has(v.id));
+    return { id: v.id, label: v.label, free: conflict !== 'busy', conflict };
+  });
 }

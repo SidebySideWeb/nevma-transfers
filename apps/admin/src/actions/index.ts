@@ -42,6 +42,7 @@ import { logAdminActivity } from '../lib/admin-activity';
 import { corporateDb } from '../lib/corporate';
 import type { Json } from '../lib/database.types';
 import { createSupabaseServerClient } from '../lib/supabase';
+import { tripRange } from '../lib/office-trip';
 import { athensLocalToInstant } from '../lib/time';
 import { signWithEnv } from '../lib/signing';
 import { PUBLIC_PLACE_KINDS } from '../lib/place-kinds';
@@ -71,7 +72,17 @@ const vehicleStatus = z.enum(['active', 'maintenance', 'retired']);
 /** Create forms omit id; Astro/Zod may still pass null. Empty → create, uuid → update. */
 const optionalFormUuid = z.union([z.string().uuid(), z.literal(''), z.null()]).optional();
 
-const pickupLocal = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+/** Unchecked checkboxes often arrive as null (Astro form parse), not omitted. */
+const formCheckbox = z
+  .union([z.literal('true'), z.literal('on'), z.literal('1'), z.literal(''), z.boolean(), z.null()])
+  .optional()
+  .transform((v) => v === true || v === 'true' || v === 'on' || v === '1');
+
+/** Accept HH:MM or HH:MM:SS from browsers; store HH:MM for Athens helpers. */
+const pickupLocal = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/)
+  .transform((v) => v.slice(0, 16));
 
 const placePin = z
   .object({ placeId: z.string().min(10), lat: z.number(), lng: z.number() })
@@ -96,11 +107,16 @@ export const server = {
     accept: 'form',
     input: z.object({
       reference: z.string().min(1),
-      vehicleId: z.string().uuid().optional().or(z.literal('')),
-      driverId: z.string().uuid().optional().or(z.literal('')),
+      // Empty Select can arrive as '' or null from Astro form parsing.
+      vehicleId: optionalFormUuid,
+      driverId: optionalFormUuid,
+      /** Drop class buffer on this booking so a soft clash can be saved without moving pick-up. */
+      acceptTightSchedule: formCheckbox,
+      /** Admin-only: accept a real trip-window overlap and store an audit trail. */
+      allowTimeOverride: formCheckbox,
     }),
     async handler(input, ctx) {
-      requireStaff(ctx.locals);
+      const staff = requireStaff(ctx.locals);
       const supabase = createSupabaseServerClient(ctx.cookies);
       const vehicleId = input.vehicleId || null;
       const driverId = input.driverId === undefined ? undefined : input.driverId || null;
@@ -110,22 +126,36 @@ export const server = {
 
       const { data: booking, error: bErr } = await supabase
         .from('bookings')
-        .select('id, class_id, blocked_range, status, driver_id, pickup_at, reference')
+        .select(
+          'id, class_id, blocked_range, status, driver_id, pickup_at, duration_minutes, reference, pickup_address, dropoff_address',
+        )
         .eq('reference', input.reference)
         .single();
       if (bErr || !booking) {
         throw new ActionError({ code: 'NOT_FOUND', message: 'Booking not found' });
       }
 
+      let vehicleLabel: string | null = null;
       if (vehicleId) {
         const { data: vehicle } = await supabase
           .from('vehicles')
-          .select('id, class_id, status')
+          .select('id, class_id, status, label')
           .eq('id', vehicleId)
           .single();
         if (!vehicle || vehicle.class_id !== booking.class_id || vehicle.status !== 'active') {
           throw new ActionError({ code: 'BAD_REQUEST', message: 'Vehicle not available for this class' });
         }
+        vehicleLabel = vehicle.label;
+      }
+
+      let driverName: string | null = null;
+      if (driverId) {
+        const { data: driver } = await supabase
+          .from('drivers')
+          .select('full_name')
+          .eq('id', driverId)
+          .maybeSingle();
+        driverName = driver?.full_name ?? null;
       }
 
       const nextStatus =
@@ -135,22 +165,130 @@ export const server = {
             ? ('confirmed' as const)
             : undefined;
 
+      const start = new Date(booking.pickup_at);
+      const end = new Date(start.getTime() + Number(booking.duration_minutes) * 60_000);
+      const ownStart = start.getTime();
+      const ownEnd = end.getTime();
+      const attempted = {
+        vehicleId: vehicleId ?? '',
+        driverId: driverId === undefined ? undefined : (driverId ?? ''),
+        acceptTightSchedule: input.acceptTightSchedule,
+      };
+
+      type ConflictItem = {
+        kind: 'vehicle' | 'driver';
+        reference: string;
+        route: string;
+        pickupAt: string;
+        endsAt: string;
+        overlapMinutes: number;
+        resourceLabel: string | null;
+      };
+
+      const routeOf = (pickup: string | null, dropoff: string | null) => {
+        const from = pickup?.trim() || 'Pick-up';
+        const to = dropoff?.trim();
+        return to ? `${from} → ${to}` : `${from} (hourly)`;
+      };
+
+      const coreConflicts = async (): Promise<ConflictItem[]> => {
+        const out: ConflictItem[] = [];
+        const pushRows = (
+          kind: 'vehicle' | 'driver',
+          rows: {
+            reference: string;
+            pickup_at: string;
+            duration_minutes: number;
+            pickup_address: string | null;
+            dropoff_address: string | null;
+          }[],
+          resourceLabel: string | null,
+        ) => {
+          for (const row of rows) {
+            const otherStart = new Date(row.pickup_at).getTime();
+            const otherEnd = otherStart + Number(row.duration_minutes) * 60_000;
+            const overlapMinutes = Math.max(
+              0,
+              Math.round((Math.min(otherEnd, ownEnd) - Math.max(otherStart, ownStart)) / 60_000),
+            );
+            if (overlapMinutes <= 0) continue;
+            out.push({
+              kind,
+              reference: row.reference,
+              route: routeOf(row.pickup_address, row.dropoff_address),
+              pickupAt: new Date(row.pickup_at).toISOString(),
+              endsAt: new Date(otherEnd).toISOString(),
+              overlapMinutes,
+              resourceLabel,
+            });
+          }
+        };
+
+        if (vehicleId) {
+          const { data: rows } = await supabase
+            .from('bookings')
+            .select('reference, pickup_at, duration_minutes, pickup_address, dropoff_address')
+            .eq('vehicle_id', vehicleId)
+            .neq('id', booking.id)
+            .in('status', ['pending', 'confirmed', 'assigned']);
+          pushRows('vehicle', rows ?? [], vehicleLabel);
+        }
+        if (driverId) {
+          const { data: rows } = await supabase
+            .from('bookings')
+            .select('reference, pickup_at, duration_minutes, pickup_address, dropoff_address')
+            .eq('driver_id', driverId)
+            .neq('id', booking.id)
+            .in('status', ['pending', 'confirmed', 'assigned']);
+          pushRows('driver', rows ?? [], driverName);
+        }
+        return out;
+      };
+
       const { error } = await supabase
         .from('bookings')
-        .update(
-          nextStatus
-            ? { vehicle_id: vehicleId, status: nextStatus, ...(driverId !== undefined ? { driver_id: driverId } : {}) }
-            : { vehicle_id: vehicleId, ...(driverId !== undefined ? { driver_id: driverId } : {}) },
-        )
+        .update({
+          vehicle_id: vehicleId,
+          ...(driverId !== undefined ? { driver_id: driverId } : {}),
+          ...(nextStatus ? { status: nextStatus } : {}),
+          ...(input.acceptTightSchedule
+            ? { blocked_range: `[${start.toISOString()},${end.toISOString()})` }
+            : {}),
+          ...(input.allowTimeOverride
+            ? {
+                overridden_conflict: true,
+                conflict_overridden_by: staff.userId,
+                conflict_overridden_at: new Date().toISOString(),
+              }
+            : {}),
+        })
         .eq('id', booking.id);
       if (error) {
+        const isOverlap =
+          error.code === '23P01' || /exclusion|vehicle_overlap|driver_overlap/i.test(error.message);
+        if (isOverlap && !input.allowTimeOverride) {
+          const conflicts = await coreConflicts();
+          if (conflicts.length > 0) {
+            return {
+              ok: false as const,
+              code: 'TIME_CONFLICT' as const,
+              conflicts,
+              attempted,
+              pickupAt: booking.pickup_at,
+            };
+          }
+          throw new ActionError({
+            code: 'BAD_REQUEST',
+            message: input.acceptTightSchedule
+              ? 'That vehicle or driver still overlaps the real trip window. Change the vehicle/driver — pick-up time stays as set.'
+              : driverId !== undefined
+                ? 'That vehicle or driver overlaps another booking (including buffer). Tick “Allow tight schedule” to keep this pick-up time, or pick another.'
+                : 'That vehicle overlaps another booking (including buffer). Tick “Allow tight schedule” to keep this pick-up time, or pick another.',
+          });
+        }
         throw new ActionError({
           code: 'BAD_REQUEST',
-          message: error.message.includes('exclusion') || error.code === '23P01'
-            ? driverId !== undefined
-              ? 'That vehicle or driver overlaps another booking or block for this time.'
-              : 'That vehicle overlaps another booking or block for this time.'
-            : error.message,
+          message: mapDbError(error),
         });
       }
       if (driverId !== undefined && driverId !== booking.driver_id) {
@@ -162,10 +300,10 @@ export const server = {
             : 'assigned'
           : 'removed';
         if (kind === 'assigned' || within48h) {
-          await callInternalDriverNotify({ reference: booking.reference, kind }, requireStaff(ctx.locals).userId);
+          await callInternalDriverNotify({ reference: booking.reference, kind }, staff.userId);
         }
       }
-      return { ok: true };
+      return { ok: true as const };
     },
   }),
 
@@ -184,6 +322,228 @@ export const server = {
         throw new ActionError({ code: 'BAD_REQUEST', message: error.message });
       }
       return { ok: true };
+    },
+  }),
+
+  /** Office edit of booking details. Never reprices. Never deletes rows. */
+  editBookingDetails: defineAction({
+    accept: 'form',
+    input: z.object({
+      reference: z.string().min(1),
+      pickupLocal,
+      classId: z.string().uuid(),
+      flightNumber: z.union([z.string(), z.null()]).optional(),
+      customerName: z.string().trim().min(1).max(200),
+      customerPhone: z.string().trim().min(3).max(40),
+      allowTimeOverride: formCheckbox,
+    }),
+    async handler(input, ctx) {
+      const staff = requireStaff(ctx.locals);
+      const supabase = createSupabaseServerClient(ctx.cookies);
+      const { data: booking, error: bErr } = await supabase
+        .from('bookings')
+        .select(
+          `id, reference, status, class_id, vehicle_id, driver_id, pickup_at, duration_minutes,
+           pickup_address, dropoff_address, customer_id, customer_name, customer_phone, flight_number,
+           overridden_conflict`,
+        )
+        .eq('reference', input.reference)
+        .single();
+      if (bErr || !booking) {
+        throw new ActionError({ code: 'NOT_FOUND', message: 'Booking not found' });
+      }
+      if (booking.status === 'cancelled' || booking.status === 'expired') {
+        throw new ActionError({
+          code: 'BAD_REQUEST',
+          message: 'Cancelled or expired bookings cannot be edited.',
+        });
+      }
+
+      const { data: cls } = await supabase
+        .from('vehicle_classes')
+        .select('id, name, buffer_minutes, active')
+        .eq('id', input.classId)
+        .maybeSingle();
+      if (!cls || !cls.active) {
+        throw new ActionError({ code: 'BAD_REQUEST', message: 'Choose an active vehicle class' });
+      }
+
+      let pickupAt: Date;
+      try {
+        pickupAt = athensLocalToInstant(input.pickupLocal);
+      } catch {
+        throw new ActionError({ code: 'BAD_REQUEST', message: 'Use YYYY-MM-DDTHH:mm for pick-up' });
+      }
+
+      const pickupChanged =
+        Math.abs(pickupAt.getTime() - new Date(booking.pickup_at).getTime()) > 1000;
+      const classChanged = input.classId !== booking.class_id;
+      const flightNumber = (input.flightNumber ?? '').trim() || null;
+      const attempted = {
+        pickupLocal: input.pickupLocal.slice(0, 16),
+        classId: input.classId,
+        flightNumber: flightNumber ?? '',
+        customerName: input.customerName,
+        customerPhone: input.customerPhone,
+      };
+
+      const patch: {
+        pickup_at?: string;
+        blocked_range?: string;
+        class_id?: string;
+        vehicle_id?: string | null;
+        vehicle_auto_assigned?: boolean;
+        flight_number?: string | null;
+        customer_name?: string;
+        customer_phone?: string;
+        overridden_conflict?: boolean;
+        conflict_overridden_by?: string | null;
+        conflict_overridden_at?: string | null;
+      } = {
+        customer_name: input.customerName,
+        customer_phone: input.customerPhone,
+        flight_number: flightNumber,
+      };
+
+      if (classChanged) {
+        patch.class_id = input.classId;
+        if (booking.vehicle_id) {
+          const { data: veh } = await supabase
+            .from('vehicles')
+            .select('id, class_id')
+            .eq('id', booking.vehicle_id)
+            .maybeSingle();
+          // Keep the booking; only unassign a vehicle that cannot stay on the new class.
+          if (!veh || veh.class_id !== input.classId) {
+            patch.vehicle_id = null;
+            patch.vehicle_auto_assigned = false;
+          }
+        }
+      }
+
+      if (pickupChanged || classChanged) {
+        patch.pickup_at = pickupAt.toISOString();
+        patch.blocked_range = tripRange(
+          pickupAt,
+          Number(booking.duration_minutes),
+          Number(cls.buffer_minutes),
+        );
+      }
+
+      if (input.allowTimeOverride && (pickupChanged || classChanged)) {
+        patch.overridden_conflict = true;
+        patch.conflict_overridden_by = staff.userId;
+        patch.conflict_overridden_at = new Date().toISOString();
+      }
+
+      const { error } = await supabase.from('bookings').update(patch).eq('id', booking.id);
+      if (error) {
+        const isOverlap =
+          error.code === '23P01' || /exclusion|vehicle_overlap|driver_overlap/i.test(error.message);
+        if (isOverlap && !input.allowTimeOverride && (pickupChanged || classChanged)) {
+          type ConflictItem = {
+            kind: 'vehicle' | 'driver';
+            reference: string;
+            route: string;
+            pickupAt: string;
+            endsAt: string;
+            overlapMinutes: number;
+            resourceLabel: string | null;
+          };
+          const ownStart = pickupAt.getTime();
+          const ownEnd = ownStart + Number(booking.duration_minutes) * 60_000;
+          const routeOf = (pickup: string | null, dropoff: string | null) => {
+            const from = pickup?.trim() || 'Pick-up';
+            const to = dropoff?.trim();
+            return to ? `${from} → ${to}` : `${from} (hourly)`;
+          };
+          const conflicts: ConflictItem[] = [];
+          const vehicleId = patch.vehicle_id === null ? null : booking.vehicle_id;
+          const driverId = booking.driver_id;
+          if (vehicleId) {
+            const { data: veh } = await supabase
+              .from('vehicles')
+              .select('label')
+              .eq('id', vehicleId)
+              .maybeSingle();
+            const { data: rows } = await supabase
+              .from('bookings')
+              .select('reference, pickup_at, duration_minutes, pickup_address, dropoff_address')
+              .eq('vehicle_id', vehicleId)
+              .neq('id', booking.id)
+              .in('status', ['pending', 'confirmed', 'assigned']);
+            for (const row of rows ?? []) {
+              const otherStart = new Date(row.pickup_at).getTime();
+              const otherEnd = otherStart + Number(row.duration_minutes) * 60_000;
+              const overlapMinutes = Math.max(
+                0,
+                Math.round((Math.min(otherEnd, ownEnd) - Math.max(otherStart, ownStart)) / 60_000),
+              );
+              if (overlapMinutes <= 0) continue;
+              conflicts.push({
+                kind: 'vehicle',
+                reference: row.reference,
+                route: routeOf(row.pickup_address, row.dropoff_address),
+                pickupAt: new Date(row.pickup_at).toISOString(),
+                endsAt: new Date(otherEnd).toISOString(),
+                overlapMinutes,
+                resourceLabel: veh?.label ?? null,
+              });
+            }
+          }
+          if (driverId) {
+            const { data: rows } = await supabase
+              .from('bookings')
+              .select('reference, pickup_at, duration_minutes, pickup_address, dropoff_address')
+              .eq('driver_id', driverId)
+              .neq('id', booking.id)
+              .in('status', ['pending', 'confirmed', 'assigned']);
+            const { data: drv } = await supabase
+              .from('drivers')
+              .select('full_name')
+              .eq('id', driverId)
+              .maybeSingle();
+            for (const row of rows ?? []) {
+              const otherStart = new Date(row.pickup_at).getTime();
+              const otherEnd = otherStart + Number(row.duration_minutes) * 60_000;
+              const overlapMinutes = Math.max(
+                0,
+                Math.round((Math.min(otherEnd, ownEnd) - Math.max(otherStart, ownStart)) / 60_000),
+              );
+              if (overlapMinutes <= 0) continue;
+              conflicts.push({
+                kind: 'driver',
+                reference: row.reference,
+                route: routeOf(row.pickup_address, row.dropoff_address),
+                pickupAt: new Date(row.pickup_at).toISOString(),
+                endsAt: new Date(otherEnd).toISOString(),
+                overlapMinutes,
+                resourceLabel: drv?.full_name ?? null,
+              });
+            }
+          }
+          if (conflicts.length > 0) {
+            return {
+              ok: false as const,
+              code: 'TIME_CONFLICT' as const,
+              conflicts,
+              attempted,
+              pickupAt: pickupAt.toISOString(),
+            };
+          }
+        }
+        throw new ActionError({ code: 'BAD_REQUEST', message: mapDbError(error) });
+      }
+
+      // Keep linked customer in sync when present — update only, never delete.
+      if (booking.customer_id) {
+        await supabase
+          .from('customers')
+          .update({ name: input.customerName, phone: input.customerPhone })
+          .eq('id', booking.customer_id);
+      }
+
+      return { ok: true as const };
     },
   }),
 
@@ -1416,6 +1776,8 @@ export const server = {
       offlineMethod: z.enum(['cash', 'bank_transfer', 'on_account']).optional(),
       companyId: z.uuid().optional(),
       emailCustomer: z.boolean(),
+      acceptTightSchedule: z.boolean().optional(),
+      allowTimeOverride: z.boolean().optional(),
     }),
     async handler(input, ctx) {
       const staff = requireStaff(ctx.locals);
@@ -1451,6 +1813,7 @@ export const server = {
           code: result.code ?? 'invalid_request',
           message: result.message,
           fields: result.fields ?? {},
+          ...(result.conflicts ? { conflicts: result.conflicts } : {}),
         };
       }
       const data = result.data as { reference: string; checkoutUrl?: string; vivaTimeoutCapped?: boolean };
@@ -1699,6 +2062,7 @@ export const server = {
         .union([z.string().uuid(), z.literal(''), z.null()])
         .optional()
         .transform((v) => (v ? v : undefined)),
+      acceptTightSchedule: formCheckbox,
     }),
     async handler(input, ctx) {
       const staff = requireStaff(ctx.locals);
@@ -1707,15 +2071,22 @@ export const server = {
       const driverId = input.driverId || null;
       const { data: booking, error: bErr } = await supabase
         .from('bookings')
-        .select('id, driver_id, pickup_at, reference')
+        .select('id, driver_id, pickup_at, duration_minutes, reference')
         .eq('reference', input.reference)
         .single();
       if (bErr || !booking) throw new ActionError({ code: 'NOT_FOUND', message: 'Booking not found' });
 
       const prev = booking.driver_id;
+      const start = new Date(booking.pickup_at);
+      const end = new Date(start.getTime() + Number(booking.duration_minutes) * 60_000);
       const { error } = await supabase
         .from('bookings')
-        .update({ driver_id: driverId })
+        .update({
+          driver_id: driverId,
+          ...(input.acceptTightSchedule
+            ? { blocked_range: `[${start.toISOString()},${end.toISOString()})` }
+            : {}),
+        })
         .eq('id', booking.id);
       if (error) {
         let driverName: string | undefined;

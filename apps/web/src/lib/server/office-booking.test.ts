@@ -5,7 +5,7 @@ import { hasDatabaseUrl } from '../../test/has-database';
 import { BookingError } from '../booking/types';
 import { dbFromPool, setBookingDb } from './db';
 import { fail } from './http';
-import { createOfficeBooking, recordOfflinePayment } from './office-booking';
+import { createOfficeBooking, recordOfflinePayment, TimeConflictError } from './office-booking';
 import { FakePaymentProvider, resetPaymentProvider } from './payments';
 import { clearSettingsCache } from './settings';
 import { sign, verifySignature } from './signing';
@@ -379,5 +379,57 @@ describe.skipIf(!hasDatabaseUrl)('office booking API (prompt 2)', () => {
       [`office-idem:${key}`],
     );
     expect(rows[0].n).toBe(1);
+  });
+
+  async function demoEClassVehicleId() {
+    const { rows } = await db.pool.query<{ id: string }>(
+      `select v.id
+         from public.vehicles v
+         join public.vehicle_classes c on c.id = v.class_id
+        where c.key = 'demo-e-class'
+        order by v.label
+        limit 1`,
+    );
+    return rows[0]!.id;
+  }
+
+  it('returns a structured time conflict unless admin overrides it', async () => {
+    const vehicleId = await demoEClassVehicleId();
+    await createOfficeBooking(
+      baseBody({
+        vehicleId,
+        pickupLocal: '2027-06-15T12:00',
+      }),
+      staffId,
+    );
+
+    await expect(
+      createOfficeBooking(
+        baseBody({
+          vehicleId,
+          pickupLocal: '2027-06-15T12:30',
+        }),
+        staffId,
+      ),
+    ).rejects.toBeInstanceOf(TimeConflictError);
+
+    const overridden = await createOfficeBooking(
+      baseBody({
+        vehicleId,
+        pickupLocal: '2027-06-15T12:30',
+        allowTimeOverride: true,
+      }),
+      staffId,
+    );
+    const { rows } = await db.pool.query(
+      `select overridden_conflict, conflict_overridden_by, conflict_overridden_at
+         from public.bookings where reference = $1`,
+      [overridden.reference],
+    );
+    expect(rows[0]).toMatchObject({
+      overridden_conflict: true,
+      conflict_overridden_by: staffId,
+    });
+    expect(rows[0].conflict_overridden_at).toBeTruthy();
   });
 });

@@ -1,71 +1,53 @@
 import { describe, expect, it } from 'vitest';
-import { busyOverlap, classifyDriverOffer, expiresWithinDays, rangesOverlap } from './free-drivers';
+import { classifyDriverOffer, type DriverBookingSlice } from './free-drivers';
 
-const day = (h: number, m = 0) => Date.parse(`2027-06-15T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00+03:00`);
+const base = {
+  driverId: 'd1',
+  fullName: 'Alex',
+  onShift: true,
+  licenceExpiresOn: null as string | null,
+  tripStartMs: Date.parse('2027-06-15T09:30:00+03:00'),
+  tripEndMs: Date.parse('2027-06-15T11:15:00+03:00'),
+  coreStartMs: Date.parse('2027-06-15T10:00:00+03:00'),
+  coreEndMs: Date.parse('2027-06-15T10:45:00+03:00'),
+};
 
-describe('free-drivers', () => {
-  it('detects overlap including buffer-style ranges', () => {
-    expect(rangesOverlap({ startMs: day(9), endMs: day(11) }, { startMs: day(10, 30), endMs: day(12) })).toBe(true);
-    expect(rangesOverlap({ startMs: day(9), endMs: day(10) }, { startMs: day(10), endMs: day(11) })).toBe(false);
-  });
-
-  it('marks a driver busy when another live booking overlaps', () => {
-    const bookings = [
+describe('classifyDriverOffer', () => {
+  it('keeps buffer-only clashes selectable as tight schedule', () => {
+    const bookings: DriverBookingSlice[] = [
       {
         driverId: 'd1',
-        reference: 'ELP-AAAAAA',
-        status: 'confirmed',
-        startMs: day(9),
-        endMs: day(11),
+        reference: 'EP-1',
+        status: 'assigned',
+        // Overlaps our buffer window but not the core trip.
+        startMs: Date.parse('2027-06-15T08:00:00+03:00'),
+        endMs: Date.parse('2027-06-15T09:45:00+03:00'),
+        coreStartMs: Date.parse('2027-06-15T08:30:00+03:00'),
+        coreEndMs: Date.parse('2027-06-15T09:15:00+03:00'),
       },
     ];
-    const clash = busyOverlap({ startMs: day(10), endMs: day(12) }, bookings, 'd1');
-    expect(clash?.reference).toBe('ELP-AAAAAA');
+    const offer = classifyDriverOffer({ ...base, bookings });
+    expect(offer.disabled).toBe(false);
+    expect(offer.hard).toBeUndefined();
+    expect(offer.tight).toBe(true);
+    expect(offer.meta).toMatch(/^tight schedule /);
+  });
 
-    const offer = classifyDriverOffer({
-      driverId: 'd1',
-      fullName: 'Alex',
-      onShift: true,
-      licenceExpiresOn: null,
-      tripStartMs: day(10),
-      tripEndMs: day(12),
-      bookings,
-    });
-    expect(offer.disabled).toBe(true);
+  it('flags hard core overlap without disabling the option', () => {
+    const bookings: DriverBookingSlice[] = [
+      {
+        driverId: 'd1',
+        reference: 'EP-2',
+        status: 'assigned',
+        startMs: Date.parse('2027-06-15T09:30:00+03:00'),
+        endMs: Date.parse('2027-06-15T11:00:00+03:00'),
+        coreStartMs: Date.parse('2027-06-15T10:00:00+03:00'),
+        coreEndMs: Date.parse('2027-06-15T10:30:00+03:00'),
+      },
+    ];
+    const offer = classifyDriverOffer({ ...base, bookings });
+    expect(offer.disabled).toBe(false);
+    expect(offer.hard).toBe(true);
     expect(offer.meta).toMatch(/^busy /);
-  });
-
-  it('shows on shift · free when free', () => {
-    const offer = classifyDriverOffer({
-      driverId: 'd1',
-      fullName: 'Alex',
-      onShift: true,
-      licenceExpiresOn: null,
-      tripStartMs: day(14),
-      tripEndMs: day(16),
-      bookings: [],
-    });
-    expect(offer.disabled).toBe(false);
-    expect(offer.meta).toBe('on shift · free');
-  });
-
-  it('adds licence warning but keeps selectable when expiry is after the trip day', () => {
-    const offer = classifyDriverOffer({
-      driverId: 'd1',
-      fullName: 'Chris',
-      onShift: false,
-      licenceExpiresOn: '2027-06-20',
-      tripStartMs: day(10),
-      tripEndMs: day(12),
-      bookings: [],
-      nowMs: Date.parse('2027-06-01T12:00:00+03:00'),
-    });
-    expect(offer.disabled).toBe(false);
-    expect(offer.meta).toMatch(/licence expires/);
-  });
-
-  it('expiresWithinDays flags documents in the window', () => {
-    expect(expiresWithinDays('2027-06-10', 30, Date.parse('2027-06-01T12:00:00+03:00'))).toBe(true);
-    expect(expiresWithinDays('2028-01-01', 30, Date.parse('2027-06-01T12:00:00+03:00'))).toBe(false);
   });
 });

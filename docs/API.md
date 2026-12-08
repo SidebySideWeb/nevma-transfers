@@ -10,6 +10,7 @@ All endpoints live in `apps/web/src/pages/api/`. JSON in and out, `Cache-Control
 | `no_price` | 404 | no online price for the zone pair / class |
 | `unavailable` | 409 | no free vehicle in that class at that time |
 | `payment_failed` | 502 | Viva order or refund could not be created |
+| `TIME_CONFLICT` | 409 | **Internal office create only** (exception to the four public codes): vehicle/driver real trip window overlaps another live booking; body includes `conflicts: [...]` so staff can confirm `allowTimeOverride` and resubmit. Public booking endpoints never return this. |
 
 Viva endpoints and event ids below follow Viva's developer docs at the time of writing (developer.viva.com). **Check them against the current docs in prompt 07.**
 
@@ -139,6 +140,10 @@ Always answer `200` quickly after recording; a verification failure is logged by
 ## Internal (admin → web), signed
 
 Headers: `X-TEM-Timestamp` (unix seconds), `X-TEM-Signature` = hex HMAC-SHA256(`ADMIN_TO_WEB_SIGNING_SECRET`, `timestamp + "." + rawBody`), `X-TEM-Staff` (staff user id, for the audit column). Rejected (`invalid_request`, 401) if the signature is wrong, the timestamp is more than 5 minutes off, or the user is not in `staff`.
+
+### `POST /api/internal/bookings`
+Office create (see `docs/OFFICE-BOOKINGS.md`). Optional flags `acceptTightSchedule` (hold/booking buffer `0`) and `allowTimeOverride` (sets `overridden_conflict` audit columns). Public `/api/bookings` schemas stay `.strict()` and reject those fields.
+→ `201 { "reference": "EP-…", … }` or `409 { "error": "TIME_CONFLICT", "message": "Time conflict", "conflicts": [...] }` when a real vehicle overlap needs staff confirmation; other failures use the usual codes.
 
 ### `POST /api/internal/refund`
 `{ "reference": "EP-7K3QX2", "amountCents": 15000, "reason": "VIP security not available", "idempotencyKey": "uuid" }`

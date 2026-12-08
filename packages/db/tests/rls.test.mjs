@@ -54,7 +54,8 @@ test('AC-10 staff can read bookings and edit allowed booking columns and prices'
   });
 });
 
-test('AC-10 staff cannot change prices, customer data or payments on a booking', async () => {
+test('AC-10 staff cannot change prices, customer_email or payments on a booking', async () => {
+  // 0052 grants customer_name / customer_phone; e-mail and price stay locked.
   await asRole(db.pool, 'authenticated', staffId, async (c) => {
     await assert.rejects(c.query(`update bookings set price_cents = 1 where id = $1`, [bookingId]), (e) => e.code === '42501');
   });

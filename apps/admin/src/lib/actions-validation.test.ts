@@ -10,13 +10,22 @@ const refundInput = z.object({
   idempotencyKey: z.string().uuid(),
 });
 
-const assignInput = z.object({
-  reference: z.string().min(1),
-  vehicleId: z.string().uuid().optional().or(z.literal('')),
-});
-
 /** Same as actions/index.ts optionalFormUuid — create forms may send null. */
 const optionalFormUuid = z.union([z.string().uuid(), z.literal(''), z.null()]).optional();
+
+/** Same as actions/index.ts formCheckbox — unchecked arrives as null. */
+const formCheckbox = z
+  .union([z.literal('true'), z.literal('on'), z.literal('1'), z.literal(''), z.boolean(), z.null()])
+  .optional()
+  .transform((v) => v === true || v === 'true' || v === 'on' || v === '1');
+
+const assignInput = z.object({
+  reference: z.string().min(1),
+  vehicleId: optionalFormUuid,
+  driverId: optionalFormUuid,
+  acceptTightSchedule: formCheckbox,
+  allowTimeOverride: formCheckbox,
+});
 
 const saveCompanyInput = z.object({
   id: optionalFormUuid,
@@ -39,6 +48,35 @@ describe('action input validation', () => {
   it('rejects empty reference on assign', () => {
     const r = assignInput.safeParse({ reference: '', vehicleId: '' });
     expect(r.success).toBe(false);
+  });
+
+  it('assignVehicle accepts null/empty driverId from an empty Select', () => {
+    expect(
+      assignInput.safeParse({
+        reference: 'TEM-TEST1',
+        vehicleId: '550e8400-e29b-41d4-a716-446655440000',
+        driverId: null,
+      }).success,
+    ).toBe(true);
+    expect(
+      assignInput.safeParse({
+        reference: 'TEM-TEST1',
+        vehicleId: '',
+        driverId: '',
+      }).success,
+    ).toBe(true);
+  });
+
+  it('acceptTightSchedule treats null/empty as false and true as true', () => {
+    const base = {
+      reference: 'TEM-TEST1',
+      vehicleId: '550e8400-e29b-41d4-a716-446655440000',
+      driverId: null as null,
+    };
+    expect(assignInput.parse({ ...base, acceptTightSchedule: null }).acceptTightSchedule).toBe(false);
+    expect(assignInput.parse({ ...base, acceptTightSchedule: '' }).acceptTightSchedule).toBe(false);
+    expect(assignInput.parse(base).acceptTightSchedule).toBe(false);
+    expect(assignInput.parse({ ...base, acceptTightSchedule: 'true' }).acceptTightSchedule).toBe(true);
   });
 
   it('rejects invalid euro amount before calling internal API', () => {

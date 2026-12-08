@@ -249,3 +249,23 @@ Drops `bookings_override_needs_reason`. Office bookings may set `price_cents` di
 ## 0047 — Staff update grant for `voucher_code` (27 Nov 2026)
 
 `grant update (voucher_code) on public.bookings to authenticated` so office notes save can persist the field (RLS still staff-only).
+
+## 0048 — Office hold buffer override (8 Dec 2026)
+
+`create_office_hold(..., p_buffer_minutes)` optional 6th argument. Tight schedule passes `0` so the hold/booking blocked range is the trip core only (no class buffer padding).
+
+## 0049 — Staff update on `blocked_range` (8 Dec 2026)
+
+`grant update (blocked_range) on public.bookings to authenticated` so assignment can shrink the range for a tight schedule.
+
+## 0050 — Booking time-conflict override (8 Dec 2026)
+
+Columns `overridden_conflict`, `conflict_overridden_by`, `conflict_overridden_at` with audit CHECK. Drops GiST exclusions `bookings_no_vehicle_overlap` / `bookings_no_driver_overlap`. Trigger `bookings_z_time_conflicts` raises `23P01` `vehicle_overlap` / `driver_overlap` unless `overridden_conflict` is true.
+
+## 0051 — Staff update on conflict audit columns (8 Dec 2026)
+
+`grant update (overridden_conflict, conflict_overridden_by, conflict_overridden_at) on public.bookings to authenticated`.
+
+## 0052 — Staff update for booking detail edits (8 Dec 2026)
+
+`grant update (pickup_at, class_id, flight_number, customer_name, customer_phone, vehicle_auto_assigned) on public.bookings to authenticated`. Edits do not reprice.

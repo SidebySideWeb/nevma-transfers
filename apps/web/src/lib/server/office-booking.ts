@@ -77,6 +77,13 @@ const OfficeBookingBody = z
     /** B9: company account; its fixed price or discount replaces the public list price. */
     companyId: z.uuid().optional(),
     emailCustomer: z.boolean().default(true),
+    /**
+     * Staff confirmed a tight schedule (buffer / estimated transfer padding clash).
+     * Hold + booking use buffer 0 so only the real trip window is reserved.
+     */
+    acceptTightSchedule: z.boolean().optional(),
+    /** Staff explicitly accepts a real time overlap on manual create. */
+    allowTimeOverride: z.boolean().optional(),
   })
   .strict()
   .superRefine((v, ctx) => {
@@ -133,12 +140,87 @@ export type OfficeBookingResult = {
   vivaTimeoutCapped?: boolean;
 };
 
+export type TimeConflictItem = {
+  kind: 'vehicle' | 'driver';
+  bookingId: string;
+  reference: string;
+  route: string;
+  pickupAt: string;
+  endsAt: string;
+  overlapMinutes: number;
+  resourceLabel: string | null;
+};
+
+export class TimeConflictError extends Error {
+  conflicts: TimeConflictItem[];
+
+  constructor(conflicts: TimeConflictItem[]) {
+    super('TIME_CONFLICT');
+    this.name = 'TimeConflictError';
+    this.conflicts = conflicts;
+  }
+}
+
 const companyError = (message: string) =>
   new BookingError('invalid_request', {
     stringKey: 'error.invalid_request',
     message,
     field: 'companyId',
   });
+
+function routeLabel(pickupAddress: string | null, dropoffAddress: string | null): string {
+  const from = pickupAddress?.trim() || 'Pick-up';
+  const to = dropoffAddress?.trim();
+  return to ? `${from} -> ${to}` : `${from} (hourly)`;
+}
+
+async function vehicleTimeConflicts(input: {
+  vehicleId: string;
+  pickupAt: Date;
+  durationMinutes: number;
+  bufferMinutes: number;
+}): Promise<TimeConflictItem[]> {
+  const { rows } = await bookingDb().query<{
+    id: string;
+    reference: string;
+    pickup_at: Date;
+    duration_minutes: number;
+    pickup_address: string | null;
+    dropoff_address: string | null;
+    vehicle_label: string | null;
+  }>(
+    `select b.id, b.reference, b.pickup_at, b.duration_minutes, b.pickup_address, b.dropoff_address,
+            v.label as vehicle_label
+       from public.bookings b
+       left join public.vehicles v on v.id = b.vehicle_id
+      where b.vehicle_id = $1::uuid
+        and b.status in ('pending', 'confirmed', 'assigned')
+        and b.blocked_range && public.blocked_range_for($2::timestamptz, $3::int, $4::int)
+      order by b.pickup_at`,
+    [input.vehicleId, input.pickupAt.toISOString(), input.durationMinutes, input.bufferMinutes],
+  );
+  const ownStart = input.pickupAt.getTime();
+  const ownEnd = ownStart + input.durationMinutes * 60_000;
+  return rows
+    .map((row) => {
+      const start = new Date(row.pickup_at).getTime();
+      const end = start + Number(row.duration_minutes) * 60_000;
+      return {
+        kind: 'vehicle' as const,
+        bookingId: row.id,
+        reference: row.reference,
+        route: routeLabel(row.pickup_address, row.dropoff_address),
+        pickupAt: new Date(row.pickup_at).toISOString(),
+        endsAt: new Date(end).toISOString(),
+        overlapMinutes: Math.max(
+          0,
+          Math.round((Math.min(end, ownEnd) - Math.max(start, ownStart)) / 60_000),
+        ),
+        resourceLabel: row.vehicle_label,
+      };
+    })
+    .filter((c) => c.overlapMinutes > 0);
+}
 
 export async function createOfficeBooking(
   raw: unknown,
@@ -271,6 +353,18 @@ export async function createOfficeBooking(
     body.payment === 'link' &&
     settings.officeLinkHoldMinutes * 60 > VIVA_MAX_PAYMENT_TIMEOUT_SECONDS;
 
+  const effectiveBufferMinutes = body.acceptTightSchedule ? 0 : trip.classRow.buffer_minutes;
+
+  if (body.vehicleId && !body.allowTimeOverride) {
+    const conflicts = await vehicleTimeConflicts({
+      vehicleId: body.vehicleId,
+      pickupAt: pickup,
+      durationMinutes: trip.durationMinutes,
+      bufferMinutes: effectiveBufferMinutes,
+    });
+    if (conflicts.length) throw new TimeConflictError(conflicts);
+  }
+
   let hold: { id: string; expires_at: Date; blocked_range: unknown };
   try {
     const { rows } = await bookingDb().query<{
@@ -279,8 +373,15 @@ export async function createOfficeBooking(
       blocked_range: unknown;
     }>(
       `select id, expires_at, blocked_range
-         from public.create_office_hold($1::text, $2::timestamptz, $3::int, $4::uuid, $5::int)`,
-      [body.classKey, pickup.toISOString(), trip.durationMinutes, staffUserId, wantedHoldMinutes],
+         from public.create_office_hold($1::text, $2::timestamptz, $3::int, $4::uuid, $5::int, $6::int)`,
+      [
+        body.classKey,
+        pickup.toISOString(),
+        trip.durationMinutes,
+        staffUserId,
+        wantedHoldMinutes,
+        body.acceptTightSchedule ? 0 : null,
+      ],
     );
     hold = rows[0]!;
   } catch (e) {
@@ -349,6 +450,7 @@ export async function createOfficeBooking(
          status, hold_expires_at, payment_status, payment_method,
          invoice_status, invoice_company, invoice_vat, invoice_tax_office, invoice_address,
          visitor_key, cancel_token_hash, source, created_by, vip_security, vehicle_id, company_id,
+         overridden_conflict, conflict_overridden_by, conflict_overridden_at,
          distance_km,
          pickup_place_id, pickup_lat, pickup_lng,
          dropoff_place_id, dropoff_lat, dropoff_lng
@@ -361,9 +463,10 @@ export async function createOfficeBooking(
          $23::public.booking_status, $24::timestamptz, $25::public.payment_status, $26,
          $27::public.invoice_status, $28, $29, $30, $31,
          $32, $33, 'office', $34::uuid, $35, $36::uuid, $37::uuid,
-         $38::numeric,
-         $39, $40::float8, $41::float8,
-         $42, $43::float8, $44::float8
+         $38, $39::uuid, $40::timestamptz,
+         $41::numeric,
+         $42, $43::float8, $44::float8,
+         $45, $46::float8, $47::float8
        )
        returning id, reference, status, payment_status`,
       [
@@ -404,6 +507,9 @@ export async function createOfficeBooking(
         extras.vipSecurity,
         body.vehicleId ?? null,
         companyId,
+        body.allowTimeOverride === true,
+        body.allowTimeOverride === true ? staffUserId : null,
+        body.allowTimeOverride === true ? new Date().toISOString() : null,
         trip.distanceKm ?? null,
         pickCols.pickup_place_id,
         pickCols.pickup_lat,
@@ -488,15 +594,24 @@ export async function createOfficeBooking(
           paymentStatus: again.rows[0].payment_status,
         };
       }
-      if (msg.includes('exclusion')) {
+      if (/exclusion|vehicle_overlap|driver_overlap/i.test(msg)) {
+        if (body.vehicleId && !body.allowTimeOverride) {
+          const conflicts = await vehicleTimeConflicts({
+            vehicleId: body.vehicleId,
+            pickupAt: pickup,
+            durationMinutes: trip.durationMinutes,
+            bufferMinutes: effectiveBufferMinutes,
+          });
+          if (conflicts.length) throw new TimeConflictError(conflicts);
+        }
         throw new BookingError('unavailable', {
           stringKey: 'error.unavailable',
-          message: 'vehicle overlap',
+          message: /driver_overlap/i.test(msg) ? 'driver overlap' : 'vehicle overlap',
           field: 'vehicleId',
         });
       }
     }
-    if (e instanceof BookingError) throw e;
+    if (e instanceof BookingError || e instanceof TimeConflictError) throw e;
     throw mapPgBookingError(e);
   }
 

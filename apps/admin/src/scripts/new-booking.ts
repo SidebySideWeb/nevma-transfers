@@ -424,11 +424,27 @@ function updateSoloVehicleHint() {
     : '';
 }
 
+type VehicleRow = {
+  id: string;
+  label: string;
+  free: boolean;
+  conflict: 'none' | 'buffer' | 'busy';
+};
+type TimeConflictItem = {
+  reference: string;
+  route: string;
+  pickupAt: string;
+  endsAt: string;
+  overlapMinutes: number;
+  resourceLabel?: string | null;
+};
+let vehicleRows: VehicleRow[] = [];
+
 async function loadVehicles() {
   const mine = ++vehSeq;
   const sel = $<HTMLSelectElement>('nb-veh');
   const classKey = $('nb-cls').value;
-  let vehicles: { id: string; label: string; free: boolean }[] = [];
+  vehicleRows = [];
   if (classKey && durationMinutes && pickupLocal()) {
     const { data: res } = await actions.freeVehiclesForClass({
       classKey,
@@ -436,19 +452,106 @@ async function loadVehicles() {
       durationMinutes,
     });
     if (mine !== vehSeq) return;
-    vehicles = res ?? [];
+    vehicleRows = (res ?? []).map((v) => ({
+      id: v.id,
+      label: v.label,
+      free: v.free,
+      conflict: (v as VehicleRow).conflict ?? (v.free ? 'none' : 'busy'),
+    }));
   }
   const prev = sel.value || wantVehicle;
-  const options = vehicles.map((v) =>
-    opt(v.id, v.label, v.free ? 'free' : 'busy', !v.free, v.free && v.id === prev),
-  );
+  const options = vehicleRows.map((v) => {
+    const meta =
+      v.conflict === 'busy' ? 'busy' : v.conflict === 'buffer' ? 'tight schedule' : 'free';
+    return opt(v.id, v.label, meta, !v.free, v.free && v.id === prev);
+  });
   sel.replaceChildren(opt('', 'Assign later', undefined, false, !options.some((o) => o.selected)), ...options);
   // Keep the calendar's vehicle pending until a real list has been shown.
-  if (vehicles.length) wantVehicle = '';
+  if (vehicleRows.length) wantVehicle = '';
   refreshSelect(sel);
   setError('nb-veh', null);
-  soloActiveCount = vehicles.length;
+  soloActiveCount = vehicleRows.filter((v) => v.free).length;
   updateSoloVehicleHint();
+}
+
+function needsTightScheduleConfirm(): boolean {
+  const id = $('nb-veh').value;
+  if (!id) {
+    const selectable = vehicleRows.filter((v) => v.free);
+    return selectable.length > 0 && selectable.every((v) => v.conflict === 'buffer');
+  }
+  return vehicleRows.some((v) => v.id === id && v.conflict === 'buffer');
+}
+
+function confirmTightSchedule(): Promise<boolean> {
+  const dlg = document.getElementById('nb-tight') as HTMLDialogElement | null;
+  if (!dlg || typeof dlg.showModal !== 'function') {
+    return Promise.resolve(
+      window.confirm(
+        'This time sits inside the usual buffer or travel padding for another job. Proceed without that padding, or cancel to change the time?',
+      ),
+    );
+  }
+  return new Promise((resolve) => {
+    const go = document.getElementById('nb-tight-go')!;
+    const change = document.getElementById('nb-tight-change')!;
+    const finish = (ok: boolean) => {
+      go.removeEventListener('click', onGo);
+      change.removeEventListener('click', onChange);
+      dlg.removeEventListener('close', onClose);
+      if (dlg.open) dlg.close();
+      resolve(ok);
+    };
+    const onGo = () => finish(true);
+    const onChange = () => finish(false);
+    const onClose = () => finish(false);
+    go.addEventListener('click', onGo);
+    change.addEventListener('click', onChange);
+    dlg.addEventListener('close', onClose, { once: true });
+    dlg.showModal();
+    go.focus();
+  });
+}
+
+function athensHm(iso: string): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Athens',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(iso));
+}
+
+function confirmTimeConflict(conflicts: TimeConflictItem[]): Promise<boolean> {
+  const first = conflicts[0];
+  if (!first) return Promise.resolve(false);
+  const resource = first.resourceLabel?.trim() || 'This vehicle';
+  const text = `${resource} is already assigned to booking ${first.reference} (${first.route}, ${athensHm(first.pickupAt)}–${athensHm(first.endsAt)}). This booking starts at ${athensHm(pickupLocal())} and overlaps by ${first.overlapMinutes} min.`;
+  const dlg = document.getElementById('nb-time-conflict') as HTMLDialogElement | null;
+  const body = document.getElementById('nb-time-conflict-text');
+  if (body) body.textContent = text;
+  if (!dlg || typeof dlg.showModal !== 'function') {
+    return Promise.resolve(window.confirm(`${text} Proceed anyway?`));
+  }
+  return new Promise((resolve) => {
+    const go = document.getElementById('nb-time-conflict-go')!;
+    const cancel = document.getElementById('nb-time-conflict-cancel')!;
+    const finish = (ok: boolean) => {
+      go.removeEventListener('click', onGo);
+      cancel.removeEventListener('click', onCancel);
+      dlg.removeEventListener('close', onClose);
+      if (dlg.open) dlg.close();
+      resolve(ok);
+    };
+    const onGo = () => finish(true);
+    const onCancel = () => finish(false);
+    const onClose = () => finish(false);
+    go.addEventListener('click', onGo);
+    cancel.addEventListener('click', onCancel);
+    dlg.addEventListener('close', onClose, { once: true });
+    dlg.showModal();
+    go.focus();
+  });
 }
 
 // ---------- summary, price override, submit label ----------
@@ -666,6 +769,16 @@ form.addEventListener('submit', async (e) => {
   const errs = validate();
   if (errs.length) return showErrors(errs);
 
+  let acceptTightSchedule = false;
+  if (needsTightScheduleConfirm()) {
+    const ok = await confirmTightSchedule();
+    if (!ok) {
+      focusField('nb-time');
+      return;
+    }
+    acceptTightSchedule = true;
+  }
+
   const submit = $<HTMLButtonElement>('nb-submit');
   const label = submit.textContent;
   submit.disabled = true;
@@ -674,7 +787,7 @@ form.addEventListener('submit', async (e) => {
   const hourly = type() === 'hourly';
   const inv = ['nb-inv-company', 'nb-inv-vat', 'nb-inv-tax', 'nb-inv-addr'].map((id) => $(id).value.trim());
   const maybe = (v: string) => v.trim() || undefined;
-  const { data: res, error } = await actions.createOfficeBooking({
+  const payload = {
     idempotencyKey,
     customer: {
       name: $('nb-name').value.trim(),
@@ -709,7 +822,40 @@ form.addEventListener('submit', async (e) => {
     offlineMethod: payment() === 'link' ? undefined : ($('nb-meth').value as 'cash'),
     companyId: companyId(),
     emailCustomer: $('nb-email').checked,
-  });
+    acceptTightSchedule: acceptTightSchedule || undefined,
+  };
+
+  let { data: res, error } = await actions.createOfficeBooking(payload);
+
+  if (!acceptTightSchedule && res && !res.ok && res.code === 'unavailable') {
+    const ok = await confirmTightSchedule();
+    if (ok) {
+      ({ data: res, error } = await actions.createOfficeBooking({
+        ...payload,
+        acceptTightSchedule: true,
+      }));
+    } else {
+      submit.disabled = false;
+      submit.textContent = label;
+      focusField('nb-time');
+      return;
+    }
+  }
+
+  if (res && !res.ok && res.code === 'TIME_CONFLICT') {
+    const conflicts = ((res as { conflicts?: TimeConflictItem[] }).conflicts ?? []);
+    const ok = await confirmTimeConflict(conflicts);
+    if (ok) {
+      ({ data: res, error } = await actions.createOfficeBooking({
+        ...payload,
+        allowTimeOverride: true,
+      }));
+    } else {
+      submit.disabled = false;
+      submit.textContent = label;
+      return;
+    }
+  }
 
   if (res?.ok) {
     const capped = res.vivaTimeoutCapped ? '&capped=1' : '';
@@ -733,7 +879,7 @@ form.addEventListener('submit', async (e) => {
     if (!found.length && (res.code === 'unavailable' || res.code === 'no_price')) {
       found.push(['nb-cls', res.message]);
     }
-    if (!found.length) showBanner(res.message);
+    if (!found.length && res.code !== 'TIME_CONFLICT') showBanner(res.message);
   }
   showErrors(found);
   if (res && !res.ok && res.code === 'unavailable') void loadAvailability();

@@ -10,10 +10,11 @@ export type InternalResult =
       ok: false;
       message: string;
       status: number;
-      /** Web error code: no_price, unavailable, invalid_request, payment_failed. */
+      /** Web error code: no_price, unavailable, invalid_request, payment_failed, TIME_CONFLICT. */
       code?: string;
       /** Field name → message, when the web app can pin the error to a field. */
       fields?: Record<string, string>;
+      conflicts?: unknown;
     };
 
 async function postInternal(
@@ -47,7 +48,13 @@ async function postInternal(
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const parsed = data as { message?: string; detail?: string; error?: string; fields?: Record<string, string> };
+    const parsed = data as {
+      message?: string;
+      detail?: string;
+      error?: string;
+      fields?: Record<string, string>;
+      conflicts?: unknown;
+    };
     return {
       ok: false,
       status: res.status,
@@ -55,6 +62,7 @@ async function postInternal(
       message: parsed.detail || parsed.message || `HTTP ${res.status}`,
       code: parsed.error,
       fields: parsed.fields,
+      ...(parsed.conflicts ? { conflicts: parsed.conflicts } : {}),
     };
   }
   return { ok: true, data };
@@ -113,6 +121,10 @@ export type OfficeBookingBody = {
   /** B9: book for a company (discount / fixed prices, on-account credit check). */
   companyId?: string;
   emailCustomer: boolean;
+  /** Drop class buffer on hold/booking (soft clash). */
+  acceptTightSchedule?: boolean;
+  /** Accept real trip-window overlap with audit columns. */
+  allowTimeOverride?: boolean;
 };
 
 export async function callInternalBooking(body: OfficeBookingBody, staffUserId: string) {
