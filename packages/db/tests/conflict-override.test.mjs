@@ -17,12 +17,16 @@ before(async () => {
   const v1 = await one(`insert into vehicles (class_id, label) values ($1, 'VAN-1') returning id`, [cls.id]);
   const a = await one(`insert into zones (code, name) values ('a', 'A') returning id`);
   const b = await one(`insert into zones (code, name) values ('b', 'B') returning id`);
+  // conflict_overridden_by references auth.users — staff alone is not enough.
+  await q(`insert into auth.users (id, email) values ($1, 'office@example.com')`, [staffId]);
   await q(`insert into staff (user_id, email) values ($1, 'office@example.com')`, [staffId]);
   f = { classId: cls.id, v1: v1.id, a: a.id, b: b.id };
 });
 after(async () => db && db.drop());
 
 function booking(o = {}) {
+  const buf = o._buffer ?? 30;
+  const { _buffer: _ignored, ...rest } = o;
   const b = {
     booking_type: 'transfer',
     class_id: f.classId,
@@ -39,11 +43,9 @@ function booking(o = {}) {
     base_price_cents: 9000,
     price_cents: 9000,
     status: 'confirmed',
-    ...o,
+    ...rest,
   };
   const cols = Object.keys(b);
-  const buf = o._buffer ?? 30;
-  delete b._buffer;
   const vals = Object.values(b);
   const pickupIdx = cols.indexOf('pickup_at') + 1;
   const durIdx = cols.indexOf('duration_minutes') + 1;

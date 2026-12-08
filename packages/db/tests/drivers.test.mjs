@@ -118,6 +118,10 @@ test('trip status: drivers move forward on their own bookings while on shift; co
 
 test('pay: salary pro rata, daily, shift hours, percentage before VAT, fixed per transfer with class/route override, adjustments', async () => {
   await q(`insert into settings (key, value, description, is_demo) values ('vat_rate_bp', '2400', 'VAT', false) on conflict (key) do nothing`);
+  // Earlier tests open/close shifts (and a phone-near booking) with now(); when "today"
+  // falls in Dec 2026 those bleed into this period's day/job counts.
+  await q(`delete from bookings where driver_id = $1 and id <> all($2::uuid[])`, [f.alex, [f.b1.id, f.b2.id]]);
+  await q(`delete from driver_shifts where driver_id = $1`, [f.alex]);
   const plan = await one(`insert into driver_pay_plans (driver_id, valid_from, monthly_salary_cents, daily_rate_cents, hourly_rate_cents, percent_bp, percent_base, per_transfer_cents)
                           values ($1, '2026-11-01', 120000, 1000, 500, 1000, 'net', 1500) returning id`, [f.alex]);
   await q(`insert into driver_pay_rates (plan_id, class_id, from_zone_id, to_zone_id, amount_cents) values ($1, $2, $3, $4, 2500)`, [plan.id, f.cls, f.a, f.b]);
