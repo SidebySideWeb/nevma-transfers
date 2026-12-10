@@ -433,13 +433,12 @@ if (found && booking) {
     assignData &&
     'code' in assignData &&
     assignData.ok === false &&
-    assignData.code === 'TIME_CONFLICT' &&
-    assignData.conflicts.length > 0
+    assignData.code === 'TIME_CONFLICT'
   ) {
     assignConflict = {
       ok: false,
       code: 'TIME_CONFLICT',
-      conflicts: assignData.conflicts,
+      conflicts: assignData.conflicts ?? [],
       attempted: assignData.attempted ?? { vehicleId: '', acceptTightSchedule: false },
       pickupAt: assignData.pickupAt ?? booking.pickup_at,
     };
@@ -499,7 +498,12 @@ function conflictText(c: AssignTimeConflictItem | null, startIso: string | undef
   const who = c.resourceLabel?.trim() || (c.kind === 'driver' ? 'This driver' : 'This vehicle');
   return `${who} is already assigned to booking ${c.reference} (${c.route}, ${athensHm(c.pickupAt)}–${athensHm(c.endsAt)}). This booking starts at ${athensHm(startIso)} and overlaps by ${c.overlapMinutes} min.`;
 }
-const assignConflictText = conflictText(assignConflict?.conflicts[0] ?? null, assignConflict?.pickupAt);
+const firstAssignConflict = assignConflict?.conflicts[0] ?? null;
+const assignConflictText = firstAssignConflict
+  ? conflictText(firstAssignConflict, assignConflict?.pickupAt)
+  : assignConflict
+    ? 'That vehicle or driver overlaps another booking in this trip window (including the other booking’s buffer). Proceed anyway to keep this assignment, or cancel and pick another.'
+    : '';
 const editConflictText = conflictText(editConflict?.conflicts[0] ?? null, editConflict?.pickupAt);
 ---
 

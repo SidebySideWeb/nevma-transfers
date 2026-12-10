@@ -167,8 +167,6 @@ export const server = {
 
       const start = new Date(booking.pickup_at);
       const end = new Date(start.getTime() + Number(booking.duration_minutes) * 60_000);
-      const ownStart = start.getTime();
-      const ownEnd = end.getTime();
       const attempted = {
         vehicleId: vehicleId ?? '',
         driverId: driverId === undefined ? undefined : (driverId ?? ''),
@@ -191,7 +189,13 @@ export const server = {
         return to ? `${from} → ${to}` : `${from} (hourly)`;
       };
 
-      const coreConflicts = async (): Promise<ConflictItem[]> => {
+      // Window we are writing: tight schedule = core trip only; otherwise keep current blocked_range.
+      const ownRange =
+        input.acceptTightSchedule
+          ? { start, end }
+          : (parseTstzRange(booking.blocked_range) ?? { start, end });
+
+      const listConflicts = async (): Promise<ConflictItem[]> => {
         const out: ConflictItem[] = [];
         const pushRows = (
           kind: 'vehicle' | 'driver',
@@ -201,23 +205,34 @@ export const server = {
             duration_minutes: number;
             pickup_address: string | null;
             dropoff_address: string | null;
+            blocked_range: unknown;
           }[],
           resourceLabel: string | null,
         ) => {
           for (const row of rows) {
-            const otherStart = new Date(row.pickup_at).getTime();
-            const otherEnd = otherStart + Number(row.duration_minutes) * 60_000;
+            const otherStart = new Date(row.pickup_at);
+            const otherCoreEnd = new Date(
+              otherStart.getTime() + Number(row.duration_minutes) * 60_000,
+            );
+            // Match the DB trigger: overlap against the other booking's blocked_range (buffers included).
+            const otherBlocked =
+              parseTstzRange(row.blocked_range) ?? { start: otherStart, end: otherCoreEnd };
+            if (!rangesOverlap(ownRange, otherBlocked)) continue;
             const overlapMinutes = Math.max(
               0,
-              Math.round((Math.min(otherEnd, ownEnd) - Math.max(otherStart, ownStart)) / 60_000),
+              Math.round(
+                (Math.min(otherBlocked.end.getTime(), ownRange.end.getTime()) -
+                  Math.max(otherBlocked.start.getTime(), ownRange.start.getTime())) /
+                  60_000,
+              ),
             );
             if (overlapMinutes <= 0) continue;
             out.push({
               kind,
               reference: row.reference,
               route: routeOf(row.pickup_address, row.dropoff_address),
-              pickupAt: new Date(row.pickup_at).toISOString(),
-              endsAt: new Date(otherEnd).toISOString(),
+              pickupAt: otherStart.toISOString(),
+              endsAt: otherCoreEnd.toISOString(),
               overlapMinutes,
               resourceLabel,
             });
@@ -227,7 +242,9 @@ export const server = {
         if (vehicleId) {
           const { data: rows } = await supabase
             .from('bookings')
-            .select('reference, pickup_at, duration_minutes, pickup_address, dropoff_address')
+            .select(
+              'reference, pickup_at, duration_minutes, pickup_address, dropoff_address, blocked_range',
+            )
             .eq('vehicle_id', vehicleId)
             .neq('id', booking.id)
             .in('status', ['pending', 'confirmed', 'assigned']);
@@ -236,7 +253,9 @@ export const server = {
         if (driverId) {
           const { data: rows } = await supabase
             .from('bookings')
-            .select('reference, pickup_at, duration_minutes, pickup_address, dropoff_address')
+            .select(
+              'reference, pickup_at, duration_minutes, pickup_address, dropoff_address, blocked_range',
+            )
             .eq('driver_id', driverId)
             .neq('id', booking.id)
             .in('status', ['pending', 'confirmed', 'assigned']);
@@ -267,24 +286,15 @@ export const server = {
         const isOverlap =
           error.code === '23P01' || /exclusion|vehicle_overlap|driver_overlap/i.test(error.message);
         if (isOverlap && !input.allowTimeOverride) {
-          const conflicts = await coreConflicts();
-          if (conflicts.length > 0) {
-            return {
-              ok: false as const,
-              code: 'TIME_CONFLICT' as const,
-              conflicts,
-              attempted,
-              pickupAt: booking.pickup_at,
-            };
-          }
-          throw new ActionError({
-            code: 'BAD_REQUEST',
-            message: input.acceptTightSchedule
-              ? 'That vehicle or driver still overlaps the real trip window. Change the vehicle/driver — pick-up time stays as set.'
-              : driverId !== undefined
-                ? 'That vehicle or driver overlaps another booking (including buffer). Tick “Allow tight schedule” to keep this pick-up time, or pick another.'
-                : 'That vehicle overlaps another booking (including buffer). Tick “Allow tight schedule” to keep this pick-up time, or pick another.',
-          });
+          // Always offer the override dialog — including buffer-vs-core clashes that
+          // used to surface as a hard error when core-only comparison found nothing.
+          return {
+            ok: false as const,
+            code: 'TIME_CONFLICT' as const,
+            conflicts: await listConflicts(),
+            attempted,
+            pickupAt: booking.pickup_at,
+          };
         }
         throw new ActionError({
           code: 'BAD_REQUEST',
